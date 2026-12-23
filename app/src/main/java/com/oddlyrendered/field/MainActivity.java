@@ -12,9 +12,7 @@ import android.hardware.usb.*;
 import android.os.Bundle;
 import android.os.Build;
 import android.os.SystemClock;
-import android.view.View;
 import android.view.WindowManager;
-import android.widget.*;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -22,10 +20,10 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Experimental D3400 diagnostics. Every PTP command runs on one worker. */
+/** Field monitor USB engine. All PTP traffic, including read-only properties, runs on one worker. */
 public class MainActivity extends Activity {
     private static final String USB_PERMISSION = "com.oddlyrendered.field.USB";
-    private static final int GET_INFO=0x1001, OPEN=0x1002, CLOSE=0x1003;
+    private static final int GET_INFO=0x1001, OPEN=0x1002, CLOSE=0x1003, GET_PROP=0x1015;
     private static final int START_LV=0x9201, END_LV=0x9202, GET_LV=0x9203;
     private static final int READY=0x90c8, CAPTURE_CARD=0x9207;
     private static final int OK=0x2001, BUSY=0x2019, ALREADY_OPEN=0x201e;
@@ -37,8 +35,12 @@ public class MainActivity extends Activity {
     private final StringBuilder logs = new StringBuilder();
     private final Set<Integer> operations = new HashSet<>();
     private volatile boolean destroyed;
-    private TextView status, logView;
-    private ImageView preview;
+    private FieldUi ui;
+    private final Set<Integer> properties = new HashSet<>();
+    private final Set<Integer> unavailableProperties = new HashSet<>();
+    private ScheduledFuture<?> propertyJob;
+    private boolean readProperties=true;
+    private int nextProperty;
     private UsbDevice device;
     private UsbDeviceConnection connection;
     private UsbInterface ptpInterface;
@@ -113,45 +115,40 @@ public class MainActivity extends Activity {
             registerReceiver(permissionReceiver,permission);
             registerReceiver(deviceReceiver,usb);
         }
-        LinearLayout root=new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(16,12,16,12); root.setBackgroundColor(0xff101417);
-        status=new TextView(this); status.setTextColor(0xff80ded0);
-        status.setText("FIELD / ALPHA 0.0.4 • disconnected"); root.addView(status);
-        LinearLayout body=new LinearLayout(this);
-        root.addView(body,new LinearLayout.LayoutParams(-1,0,1));
-        preview=new ImageView(this); preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        preview.setBackgroundColor(0xff050708);
-        body.addView(preview,new LinearLayout.LayoutParams(0,-1,3));
-        ScrollView scroll=new ScrollView(this);
-        logView=new TextView(this); logView.setTextSize(11); logView.setTextColor(0xffc0c8cc);
-        scroll.addView(logView); body.addView(scroll,new LinearLayout.LayoutParams(0,-1,2));
-        HorizontalScrollView horizontal=new HorizontalScrollView(this);
-        LinearLayout buttons=new LinearLayout(this); horizontal.addView(buttons); root.addView(horizontal);
-        button(buttons,"Connect / reset",() -> submit(() -> {
-            reconnects=0; cancelRecovery(); selectCamera(findCamera(),true);
-        }));
-        button(buttons,"Live view",() -> submit(() -> {
-            wantLive=true; reconnects=0;
-            if (session) beginLive(); else selectCamera(findCamera(),false);
-        }));
-        button(buttons,"Stop",() -> submit(() -> {
-            wantLive=false; cancelFrame();
-            if (session) try { endLive(); state(model+" • connected"); }
-            catch (IOException e) { fail(e); }
-        }));
-        button(buttons,"Capture",() -> {
-            if (captureQueued.compareAndSet(false,true)) submit(() -> {
-                try { capture(); } finally { captureQueued.set(false); }
-            });
+        ui=new FieldUi(this,new FieldUi.Actions() {
+            @Override public void connect() { submit(() -> {
+                reconnects=0; cancelRecovery(); selectCamera(findCamera(),true);
+            }); }
+            @Override public void startLive() {submit(() -> {
+                wantLive=true; reconnects=0;
+                if(session) beginLive(); else selectCamera(findCamera(),false);
+            });}
+            @Override public void stopLive() {submit(() -> {
+                wantLive=false;cancelFrame();
+                if(session) try {endLive();state(model+" • connected");}
+                catch(IOException e) {fail(e);}
+            });}
+            @Override public void capture() {
+                if(captureQueued.compareAndSet(false,true)) submit(() -> {
+                    try { MainActivity.this.capture(); }
+                    finally { captureQueued.set(false); }
+                });
+            }
+            @Override public void readings(boolean enabled) {submit(() -> {
+                readProperties=enabled;cancelProperties();unavailableProperties.clear();nextProperty=0;
+                log("Read-only camera property polling "+(enabled?"enabled":"disabled"));
+                if(enabled) {scheduleProperties(500);} else clearReadouts();
+            });}
+            @Override public String logs() {synchronized(logs){return logs.toString();}}
+            @Override public void shareLogs() {
+                Intent i=new Intent(Intent.ACTION_SEND);i.setType("text/plain");
+                synchronized(logs){i.putExtra(Intent.EXTRA_TEXT,logs.toString());}
+                startActivity(Intent.createChooser(i,"Diagnostic logs"));
+            }
         });
-        button(buttons,"Share logs",() -> {
-            Intent i=new Intent(Intent.ACTION_SEND); i.setType("text/plain");
-            synchronized(logs) { i.putExtra(Intent.EXTRA_TEXT,logs.toString()); }
-            startActivity(Intent.createChooser(i,"Diagnostic logs"));
-        });
-        setContentView(root);
-        log("Alpha 0.0.4 • attach D3400 via USB OTG. Use manual focus for capture tests.");
+        setContentView(ui.view());
+        ui.immersive();
+        log("Field v0.1.0 • manual focus / SD card capture. Video mode is monitoring only.");
         handleIntent(getIntent());
     }
     @Override public void onNewIntent(Intent i) {
@@ -161,20 +158,76 @@ public class MainActivity extends Activity {
         UsbDevice attached=usbDevice(i);
         submit(() -> selectCamera(isCamera(attached)?attached:findCamera(),false));
     }
-    private void button(LinearLayout b,String label,Runnable action) {
-        Button v=new Button(this); v.setText(label); v.setOnClickListener(w -> action.run()); b.addView(v);
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if(focused && ui!=null && !destroyed)ui.immersive();
     }
     private void state(String s) {
-        if (!destroyed) runOnUiThread(() -> status.setText("FIELD / "+s));
+        final boolean connected=session, live=cameraLive, busy=capturing,
+            supported=session && operations.contains(CAPTURE_CARD);
+        if(!destroyed && ui!=null) runOnUiThread(() -> ui.setState(s,connected,live,busy,supported));
+    }
+    private void notice(String s) {
+        if(!destroyed && ui!=null)runOnUiThread(() -> ui.notice(s));
     }
     private void log(String s) {
-        final String snapshot;
         synchronized(logs) {
             logs.append(s).append('\n');
-            if (logs.length()>32000) logs.delete(0,logs.length()-28000);
-            snapshot=logs.toString();
+            if(logs.length()>32000)logs.delete(0,logs.length()-28000);
         }
-        if (!destroyed) runOnUiThread(() -> logView.setText(snapshot));
+    }
+    private void clearReadouts() {
+        if(!destroyed && ui!=null)runOnUiThread(() -> ui.clearReadouts());
+    }
+    private void displayReadout(int id,String value) {
+        if(!destroyed && ui!=null)runOnUiThread(() -> ui.readout(id,value));
+    }
+    private void cancelProperties() {
+        if(propertyJob!=null){propertyJob.cancel(false);propertyJob=null;}
+    }
+    private void scheduleProperties(long delay) {
+        cancelProperties();
+        if(session && readProperties && operations.contains(GET_PROP) && !destroyed)
+            propertyJob=io.schedule(this::pollProperty,delay,TimeUnit.MILLISECONDS);
+    }
+    private void pollProperty() {
+        propertyJob=null;
+        if(!session || !readProperties || destroyed)return;
+        // Never interfere with an explicitly requested still capture.
+        if(capturing || captureQueued.get()){scheduleProperties(800);return;}
+        int prop=0;
+        for(int i=0;i<CameraReadout.ORDER.length;i++){
+            int candidate=CameraReadout.ORDER[nextProperty++ % CameraReadout.ORDER.length];
+            if(properties.contains(candidate) && !unavailableProperties.contains(candidate)){
+                prop=candidate;break;
+            }
+        }
+        if(prop==0)return;
+        try {
+            byte[] value=command(GET_PROP,prop);
+            displayReadout(prop,CameraReadout.format(prop,value));
+        }catch(PtpError e){
+            // A rejected property is not a broken session. Skip permanent rejections.
+            displayReadout(prop,CameraReadout.UNKNOWN);
+            if(e.code!=BUSY && e.code!=0xa00b){
+                unavailableProperties.add(prop);
+                log(String.format(Locale.US,"Read-only prop %04x unavailable: %s",prop,e.getMessage()));
+            }
+        }catch(IOException | RuntimeException e){
+            // Reading properties is optional. Protect the proven LV path if a new read stalls USB.
+            if(findCamera()!=null){
+                readProperties=false;
+                clearReadouts();
+                if(!destroyed && ui!=null)runOnUiThread(() -> ui.readingsDisabled());
+                log("Property polling disabled after transport error; use Settings to re-enable.");
+                notice("Camera readings paused • attempting recovery");
+            }
+            // A physical unplug is expected; keep the user's readout preference.
+            fail(e);
+            return;
+        }
+        // One property at a time, not a burst of commands between video frames.
+        scheduleProperties(1300);
     }
     private UsbDevice findCamera() {
         for (UsbDevice d:manager.getDeviceList().values()) if (isCamera(d)) return d;
@@ -255,6 +308,7 @@ public class MainActivity extends Activity {
             state(model+" • connected");
             if(wantLive) beginLive();
             else reconnects=0;
+            if(session) scheduleProperties(1700);
         } catch(IOException | RuntimeException e) { fail(e); }
     }
     private void drainStaleInput() {
@@ -269,7 +323,8 @@ public class MainActivity extends Activity {
         if(count>0) log("Recovery discarded "+count+" bytes from an incomplete previous transaction.");
     }
     private void release(boolean graceful) {
-        cancelFrame();
+        cancelFrame();cancelProperties();clearReadouts();
+        unavailableProperties.clear();nextProperty=0;
         if(connection!=null) {
             if(graceful && session && !badTransport) {
                 try { if(cameraLive) command(END_LV); } catch(IOException ignored) {}
@@ -323,7 +378,7 @@ public class MainActivity extends Activity {
                 throw new IOException("USB write failed");
             byte[] data=null;
             for(int containers=0;containers<8;containers++) {
-                byte[] packet=readContainer(op==CAPTURE_CARD?20000:12000);
+                byte[] packet=readContainer(op==CAPTURE_CARD?20000:op==GET_PROP?3500:12000);
                 ByteBuffer h=le(packet);
                 h.getInt(); int type=h.getShort()&0xffff,code=h.getShort()&0xffff,tid=h.getInt();
                 if(type==4) {log(String.format(Locale.US,"PTP event %04x",code));continue;}
@@ -381,7 +436,7 @@ public class MainActivity extends Activity {
     private void parseInfo(byte[] a) throws IOException {
         try {
             ByteBuffer b=le(a); b.getShort(); b.getInt(); b.getShort(); ptpString(b); b.getShort();
-            int n=b.getInt(); operations.clear();
+            int n=b.getInt(); operations.clear();properties.clear();
             if(n<0 || n>b.remaining()/2) throw new IOException("Invalid PTP operations list");
             for(int i=0;i<n;i++) operations.add(b.getShort()&0xffff);
             log("Operations: "+operations.size()+"; live view="+operations.contains(GET_LV)
@@ -391,7 +446,10 @@ public class MainActivity extends Activity {
                 if(count<0 || count>b.remaining()/2) throw new IOException("Invalid PTP property list");
                 if(i==1) {
                     StringBuilder props=new StringBuilder();
-                    for(int j=0;j<count;j++) props.append(String.format(Locale.US,"%04x ",b.getShort()&0xffff));
+                    for(int j=0;j<count;j++) {
+                        int prop=b.getShort()&0xffff;
+                        properties.add(prop);props.append(String.format(Locale.US,"%04x ",prop));
+                    }
                     log("Properties: "+props);
                 } else b.position(b.position()+count*2);
             }
@@ -455,7 +513,7 @@ public class MainActivity extends Activity {
                 if(goodFrames==0) log("First preview: "+bitmap.getWidth()+" x "+bitmap.getHeight());
                 goodFrames++; decodeFailures=0; fpsFrames++;
                 if(goodFrames>=30) reconnects=0;
-                if(!destroyed) runOnUiThread(() -> preview.setImageBitmap(bitmap));
+                if(!destroyed && ui!=null) runOnUiThread(() -> ui.frame(bitmap));
             }
             long now=SystemClock.elapsedRealtime();
             if(now-fpsSince>=1000) {
@@ -472,7 +530,7 @@ public class MainActivity extends Activity {
     private void capture() {
         if(destroyed) return;
         if(!session || !operations.contains(CAPTURE_CARD)) {
-            log("Connect first; Nikon SD-card capture must be advertised.");return;
+            log("Connect first; Nikon SD-card capture must be advertised.");notice("Camera not ready for capture");state("Camera not ready");return;
         }
         capturing=true; cancelFrame(); state("Capturing");
         boolean sent=false, accepted=false;
@@ -487,13 +545,15 @@ public class MainActivity extends Activity {
             log("Camera accepted capture; waiting for ready");
             waitReady(15000);
             log("Camera ready after capture. Check SD card for the photo.");
+            notice("Capture accepted • check SD card");
         } catch(PtpError e) {
             log((accepted?"Post-capture status error: ":"Camera declined capture/action: ")+e.getMessage());
+            notice(accepted?"Capture status uncertain • check SD card":"Camera declined capture");
             if(!sent) {
                 capturing=false; fail(e);return;
             }
         } catch(IOException | RuntimeException e) {
-            if(sent) log("Capture outcome uncertain; check SD card. Shutter will not be retried.");
+            if(sent) {log("Capture outcome uncertain; check SD card. Shutter will not be retried.");notice("Capture uncertain • check SD card");}
             capturing=false; fail(e);return;
         } finally {capturing=false;}
         if(wantLive && session) beginLive(); else state(model+" • connected");
