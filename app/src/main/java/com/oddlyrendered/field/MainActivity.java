@@ -46,7 +46,8 @@ public class MainActivity extends Activity {
     private UsbInterface ptpInterface;
     private UsbEndpoint in, out;
     private int tx, reconnects, busyFrames, goodFrames, decodeFailures;
-    private boolean session, cameraLive, wantLive, badTransport, capturing;
+    private boolean session, cameraLive, wantLive, badTransport, capturing, focusing;
+    private boolean eventPollingUnavailable;
     private String pendingPermission;
     private ScheduledFuture<?> frameJob, recoveryJob;
     private final byte[] rx = new byte[16384];
@@ -128,10 +129,16 @@ public class MainActivity extends Activity {
                 if(session) try {endLive();state(model+" • connected");}
                 catch(IOException e) {fail(e);}
             });}
-            @Override public void capture() {
+            @Override public void capture(boolean autofocus,boolean verify) {
                 if(captureQueued.compareAndSet(false,true)) submit(() -> {
-                    try { MainActivity.this.capture(); }
+                    try { MainActivity.this.capture(autofocus,verify); }
                     finally { captureQueued.set(false); }
+                });
+            }
+            @Override public void autofocus(){
+                if(captureQueued.compareAndSet(false,true))submit(() -> {
+                    try { MainActivity.this.autofocus(); }
+                    finally {captureQueued.set(false);}
                 });
             }
             @Override public void readings(boolean enabled) {submit(() -> {
@@ -148,7 +155,7 @@ public class MainActivity extends Activity {
         });
         setContentView(ui.view());
         ui.immersive();
-        log("Field v0.1.0 • manual focus / SD card capture. Video mode is monitoring only.");
+        log("Field v0.1.1 • selectable MF/AF capture to SD card; event verification when advertised. Video monitoring only.");
         handleIntent(getIntent());
     }
     @Override public void onNewIntent(Intent i) {
@@ -163,9 +170,10 @@ public class MainActivity extends Activity {
         if(focused && ui!=null && !destroyed)ui.immersive();
     }
     private void state(String s) {
-        final boolean connected=session, live=cameraLive, busy=capturing,
-            supported=session && operations.contains(CAPTURE_CARD);
-        if(!destroyed && ui!=null) runOnUiThread(() -> ui.setState(s,connected,live,busy,supported));
+        final boolean connected=session, live=cameraLive, busy=capturing, focusBusy=focusing,
+            supported=session && operations.contains(CAPTURE_CARD),
+            afSupported=session && operations.contains(NikonCapture.AF_DRIVE);
+        if(!destroyed && ui!=null) runOnUiThread(() -> ui.setState(s,connected,live,busy,supported,afSupported,focusBusy));
     }
     private void notice(String s) {
         if(!destroyed && ui!=null)runOnUiThread(() -> ui.notice(s));
@@ -194,7 +202,7 @@ public class MainActivity extends Activity {
         propertyJob=null;
         if(!session || !readProperties || destroyed)return;
         // Never interfere with an explicitly requested still capture.
-        if(capturing || captureQueued.get()){scheduleProperties(800);return;}
+        if(capturing || focusing || captureQueued.get()){scheduleProperties(800);return;}
         int prop=0;
         for(int i=0;i<CameraReadout.ORDER.length;i++){
             int candidate=CameraReadout.ORDER[nextProperty++ % CameraReadout.ORDER.length];
@@ -378,7 +386,8 @@ public class MainActivity extends Activity {
                 throw new IOException("USB write failed");
             byte[] data=null;
             for(int containers=0;containers<8;containers++) {
-                byte[] packet=readContainer(op==CAPTURE_CARD?20000:op==GET_PROP?3500:12000);
+                byte[] packet=readContainer(op==CAPTURE_CARD?20000:
+                    (op==GET_PROP || op==NikonCapture.GET_EVENT || op==NikonCapture.GET_OBJECT_INFO)?3500:12000);
                 ByteBuffer h=le(packet);
                 h.getInt(); int type=h.getShort()&0xffff,code=h.getShort()&0xffff,tid=h.getInt();
                 if(type==4) {log(String.format(Locale.US,"PTP event %04x",code));continue;}
@@ -440,7 +449,8 @@ public class MainActivity extends Activity {
             if(n<0 || n>b.remaining()/2) throw new IOException("Invalid PTP operations list");
             for(int i=0;i<n;i++) operations.add(b.getShort()&0xffff);
             log("Operations: "+operations.size()+"; live view="+operations.contains(GET_LV)
-                +"; card capture="+operations.contains(CAPTURE_CARD)+"; movie start="+operations.contains(0x920a));
+                +"; card capture="+operations.contains(CAPTURE_CARD)+"; AF drive="+operations.contains(NikonCapture.AF_DRIVE)
+                +"; Nikon events="+operations.contains(NikonCapture.GET_EVENT)+"; movie start="+operations.contains(0x920a));
             for(int i=0;i<4;i++) {
                 int count=b.getInt();
                 if(count<0 || count>b.remaining()/2) throw new IOException("Invalid PTP property list");
@@ -468,22 +478,39 @@ public class MainActivity extends Activity {
         } while(!destroyed && SystemClock.elapsedRealtime()<deadline);
         throw new IOException("Camera still busy");
     }
-    private void beginLive() {
-        if(!wantLive || !session || destroyed || capturing) return;
+    private void beginLive(){beginLive(false);}
+    private void beginLive(boolean afterCameraAction) {
+        if(!wantLive || !session || destroyed || capturing || focusing) return;
         if(!operations.contains(START_LV) || !operations.contains(GET_LV)) {
             log("Camera does not advertise live view"); wantLive=false; return;
         }
         cancelFrame();
         try {
             if(!cameraLive) {
-                waitReady(5000);
-                command(START_LV); cameraLive=true;
+                int attempts=afterCameraAction?3:1;
+                for(int i=0;i<attempts;i++){
+                    try {
+                        waitReady(5000);
+                        command(START_LV);cameraLive=true;break;
+                    }catch(PtpError e){
+                        boolean retryable=e.code==NikonCapture.OUT_OF_FOCUS || e.code==NikonCapture.INVALID_STATUS || e.code==BUSY;
+                        if(!retryable || i+1==attempts)throw e;
+                        log("Preview restart deferred: "+e.getMessage());
+                        SystemClock.sleep(350);
+                    }
+                }
                 log("Live view started");
             }
             busyFrames=0; goodFrames=0; decodeFailures=0; fpsFrames=0; fpsSince=SystemClock.elapsedRealtime();
             state(model+" • starting preview");
             scheduleFrame(700);
-        } catch(IOException e) {fail(e);}
+        } catch(IOException e) {
+            if(afterCameraAction && !badTransport){
+                log("Camera refused preview restart without USB failure: "+e.getMessage());
+                state("Preview paused • tap START LV");
+                notice("Camera not ready for live view. Tap START LV.");
+            }else fail(e);
+        }
     }
     private void scheduleFrame(long delay) {
         if(wantLive && cameraLive && session && !destroyed)
@@ -491,7 +518,7 @@ public class MainActivity extends Activity {
     }
     private void pollFrame() {
         frameJob=null;
-        if(!wantLive || !session || !cameraLive || destroyed || capturing) return;
+        if(!wantLive || !session || !cameraLive || destroyed || capturing || focusing) return;
         try {
             byte[] payload;
             try {payload=command(GET_LV);}
@@ -527,36 +554,141 @@ public class MainActivity extends Activity {
         cancelFrame();
         if(cameraLive) {command(END_LV);cameraLive=false;log("Live view stopped");}
     }
-    private void capture() {
-        if(destroyed) return;
-        if(!session || !operations.contains(CAPTURE_CARD)) {
-            log("Connect first; Nikon SD-card capture must be advertised.");notice("Camera not ready for capture");state("Camera not ready");return;
+    /**
+     * Capture evidence is optional. Drain old events before the one and only
+     * shutter command; never attribute an old ObjectAdded to the new exposure.
+     */
+    private boolean prepareCaptureEvents(boolean requested) throws IOException {
+        if(!requested || eventPollingUnavailable || !operations.contains(NikonCapture.GET_EVENT)){
+            log("Capture verification: "+(!requested?"disabled by user":"Nikon GetEvent not available"));
+            return false;
         }
-        capturing=true; cancelFrame(); state("Capturing");
-        boolean sent=false, accepted=false;
+        try {
+            for(int i=0;i<4;i++){
+                NikonCapture.Event[] events=NikonCapture.events(command(NikonCapture.GET_EVENT));
+                if(events.length==0){log("Capture event queue cleared");return true;}
+                log("Discarded "+events.length+" pre-capture event(s)");
+            }
+            log("Capture event queue did not clear; verification skipped for this shot");
+            return false;
+        }catch(PtpError | IllegalArgumentException e){
+            eventPollingUnavailable=true;log("Event verification unavailable: "+e.getMessage());return false;
+        }catch(IOException e){
+            eventPollingUnavailable=true;
+            log("Event polling disabled after transport failure; no shutter command sent");
+            throw e;
+        }
+    }
+
+    private String verifyCaptureEvents(boolean usable) throws IOException {
+        if(!usable)return "Capture accepted; SD card file unverified";
+        boolean complete=false, objectAdded=false, storedObject=false;
+        Set<Long> handles=new HashSet<>(), checked=new HashSet<>();
+        long deadline=SystemClock.elapsedRealtime()+2600;
+        try {
+            do {
+                NikonCapture.Event[] events=NikonCapture.events(command(NikonCapture.GET_EVENT));
+                for(NikonCapture.Event e:events){
+                    log(String.format(Locale.US,"Capture event %04x parameter %08x",e.code,e.parameter));
+                    if(e.code==NikonCapture.CAPTURE_COMPLETE)complete=true;
+                    if(e.code==NikonCapture.OBJECT_ADDED){
+                        objectAdded=true;
+                        if(e.parameter!=0 && e.parameter!=0xffffffffL)handles.add(e.parameter);
+                    }
+                }
+                // CaptureComplete and ObjectAdded may arrive in opposite orders.
+                if(complete && objectAdded){
+                    if(operations.contains(NikonCapture.GET_OBJECT_INFO)){
+                        for(long h:handles){
+                            if(checked.size()>=3 || SystemClock.elapsedRealtime()>=deadline)break;
+                            if(!checked.add(h))continue;
+                            try {
+                                if(NikonCapture.storedImageOrFile(command(NikonCapture.GET_OBJECT_INFO,(int)h))){
+                                    storedObject=true;break;
+                                }
+                            }catch(PtpError e){log("Object info unavailable: "+e.getMessage());}
+                        }
+                    }
+                    if(storedObject || checked.size()>=3 || !operations.contains(NikonCapture.GET_OBJECT_INFO))break;
+                }
+                if(!complete || !objectAdded || !storedObject)SystemClock.sleep(180);
+            }while(!destroyed && SystemClock.elapsedRealtime()<deadline);
+        }catch(PtpError | IllegalArgumentException e){
+            eventPollingUnavailable=true;
+            log("Capture event verification unavailable: "+e.getMessage());
+        }catch(IOException e){
+            eventPollingUnavailable=true;
+            log("Event verification disabled after transport error; no shutter retry");
+            throw e;
+        }
+        if(complete && storedObject)return "Capture confirmed • new stored camera object";
+        if(complete && objectAdded)return "Capture complete • new object reported; SD file unverified";
+        if(complete)return "Capture complete • SD card file unverified";
+        if(objectAdded)return "New object reported • completion unverified";
+        return "Capture accepted; SD card file unverified";
+    }
+
+    private void autofocus(){
+        if(destroyed)return;
+        if(!session || !operations.contains(NikonCapture.AF_DRIVE)){
+            notice("Standalone AF is not advertised by this camera");
+            state("AF unavailable");return;
+        }
+        focusing=true;cancelFrame();state("Focusing");
+        try {
+            log("AF drive 90c1 • no shutter command");
+            command(NikonCapture.AF_DRIVE);
+            if(operations.contains(READY)){
+                waitReady(5000);
+                log("Camera reports autofocus ready");
+                notice("Camera reports AF ready");
+            }else {
+                log("AF command accepted; focus unverified");
+                notice("AF accepted • focus unverified");
+            }
+        }catch(PtpError e){
+            log("AF response: "+e.getMessage()+" • "+NikonCapture.reason(e.code));
+            notice(NikonCapture.reason(e.code));
+        }catch(IOException | RuntimeException e){
+            log("AF action failed: "+e.getMessage());
+            if(badTransport){focusing=false;fail(e);return;}
+            notice("Autofocus not confirmed. Check focus mode.");
+        }finally {focusing=false;}
+        if(wantLive && session)beginLive(true);else state(model+" • connected");
+    }
+
+    private void capture(boolean autofocus,boolean verify) {
+        if(destroyed)return;
+        if(!session || !operations.contains(CAPTURE_CARD)){
+            log("Connect first; Nikon SD-card capture must be advertised.");
+            notice("Camera not ready for capture");state("Camera not ready");return;
+        }
+        capturing=true;cancelFrame();state("Capturing");
+        boolean sent=false,accepted=false;
         try {
             endLive();
             waitReady(6000);
-            // Nikon InitiateCaptureRecInMedia: no autofocus, save to SD card.
-            // Never repeat a shutter command automatically after a timeout.
-            log("Capture: Nikon 9207 / manual focus / SD card");
-            sent=true;
-            command(CAPTURE_CARD,0xffffffff,0); accepted=true;
+            // The MF path uses the same tested 0xffffffff,0 parameters.
+            // Only AF capture changes the first parameter to 0xfffffffe.
+            boolean haveEvents=prepareCaptureEvents(verify);
+            log("Capture: Nikon 9207 / "+(autofocus?"autofocus":"manual focus")+" / SD card");
+            int[] params=NikonCapture.cardParameters(autofocus);
+            sent=true;command(CAPTURE_CARD,params);accepted=true;
             log("Camera accepted capture; waiting for ready");
             waitReady(15000);
-            log("Camera ready after capture. Check SD card for the photo.");
-            notice("Capture accepted • check SD card");
-        } catch(PtpError e) {
-            log((accepted?"Post-capture status error: ":"Camera declined capture/action: ")+e.getMessage());
-            notice(accepted?"Capture status uncertain • check SD card":"Camera declined capture");
-            if(!sent) {
-                capturing=false; fail(e);return;
-            }
-        } catch(IOException | RuntimeException e) {
-            if(sent) {log("Capture outcome uncertain; check SD card. Shutter will not be retried.");notice("Capture uncertain • check SD card");}
-            capturing=false; fail(e);return;
-        } finally {capturing=false;}
-        if(wantLive && session) beginLive(); else state(model+" • connected");
+            String result=verifyCaptureEvents(haveEvents);
+            log(result);notice(result);
+        }catch(PtpError e){
+            log((accepted?"Post-capture status error: ":"Camera declined capture/action: ")+e.getMessage()
+                    +" • "+NikonCapture.reason(e.code)+" • no automatic shutter retry");
+            notice(NikonCapture.reason(e.code));
+        }catch(IOException | RuntimeException e){
+            log("Capture action failed: "+e.getMessage()+"; sent="+sent+"; accepted="+accepted);
+            if(sent)notice("Capture outcome uncertain • check SD card; not retried");
+            else notice("Capture not sent. Check camera and retry.");
+            if(badTransport){capturing=false;fail(e);return;}
+        }finally{capturing=false;}
+        if(wantLive && session)beginLive(true);else state(model+" • connected");
     }
     @Override protected void onDestroy() {
         destroyed=true;
